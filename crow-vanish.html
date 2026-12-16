@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Crow Vanish</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+  :root { --ink:#0d0b10; --ember:#e0442f; --bone:#efe9e1; }
+  * { box-sizing:border-box; margin:0; }
+  html, body { height:100%; background:var(--ink); color:var(--bone); font-family:Georgia, "Times New Roman", serif; overflow:hidden; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; display:block; }
+  video { position:fixed; width:1px; height:1px; opacity:0; pointer-events:none; }
+  #start { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:18px; padding:32px; text-align:center; background:var(--ink); z-index:5; }
+  #start h1 { font-size:2.4rem; font-weight:400; letter-spacing:.04em; }
+  #start p { max-width:30ch; line-height:1.5; opacity:.8; }
+  button { font:inherit; color:var(--bone); background:transparent; border:1px solid var(--bone); padding:12px 22px; border-radius:2px; font-size:1rem; }
+  button.primary { background:var(--ember); border-color:var(--ember); color:#fff; }
+  #bar { position:fixed; left:0; right:0; bottom:0; display:flex; gap:10px; justify-content:center; padding:14px 14px calc(14px + env(safe-area-inset-bottom, 0px)); z-index:3; }
+  #msg { position:fixed; top:calc(14px + env(safe-area-inset-top, 0px)); left:0; right:0; text-align:center; z-index:3; font-size:1rem; text-shadow:0 1px 6px #000; padding:0 16px; }
+  .hide { display:none !important; }
+</style>
+</head>
+<body>
+<div id="start">
+  <h1>Crow Vanish</h1>
+  <p>Step out of frame, capture the empty room, then make the two-finger seal to vanish into crows.</p>
+  <button class="primary" id="go">Start camera</button>
+  <p id="err"></p>
+</div>
+<video id="v" playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="msg"></div>
+<div id="bar" class="hide">
+  <button id="cap">1. Capture empty room</button>
+  <button id="vanish">Vanish</button>
+  <button id="flip">Flip</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const video = $('v'), canvas = $('c'), ctx = canvas.getContext('2d');
+  const msg = $('msg');
+  let W = 0, H = 0, dpr = 1;
+  let facing = 'user';
+  let stream = null, hands = null;
+  let plate = null;              // clean background snapshot
+  let plateAlpha = 0, plateTarget = 0;
+  let lastHands = [];
+  let crows = [];
+  let sealHold = 0, cooldown = 0;
+  let vanished = false;
+  let lastT = performance.now();
+  let busy = false;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = innerWidth; H = innerHeight;
+    canvas.width = W * dpr; canvas.height = H * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  addEventListener('resize', resize); resize();
+
+  function say(t) { msg.textContent = t; }
+
+  // ---- camera + hand tracking ----
+  async function startCamera() {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: facing, width: { ideal: 960 }, height: { ideal: 720 } }, audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+  }
+
+  async function init() {
+    try {
+      await startCamera();
+      hands = new Hands({ locateFile: f => 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/' + f });
+      hands.setOptions({ maxNumHands: 2, modelComplexity: 0, minDetectionConfidence: 0.6, minTrackingConfidence: 0.5 });
+      hands.onResults(r => { lastHands = r.multiHandLandmarks || []; });
+      $('start').classList.add('hide');
+      $('bar').classList.remove('hide');
+      say('Step out of frame, then tap "Capture empty room".');
+      requestAnimationFrame(loop);
+      detectLoop();
+    } catch (e) {
+      $('err').textContent = 'Camera or tracking failed: ' + e.message + '. Open this page over https and allow camera access.';
+    }
+  }
+
+  async function detectLoop() {
+    if (hands && video.readyState >= 2 && !busy) {
+      busy = true;
+      try { await hands.send({ image: video }); } catch (e) {}
+      busy = false;
+    }
+    setTimeout(detectLoop, 33);
+  }
+
+  // ---- video cover transform (mirrored for front camera) ----
+  function xf() {
+    const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+    const s = Math.max(W / vw, H / vh);
+    return { vw, vh, s, ox: (W - vw * s) / 2, oy: (H - vh * s) / 2, mirror: facing === 'user' };
+  }
+  function pt(l, t) {
+    let x = t.ox + l.x * t.vw * t.s, y = t.oy + l.y * t.vh * t.s;
+    if (t.mirror) x = W - x;
+    return [x, y];
+  }
+  function drawSource(src, t, alpha) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    if (t.mirror) { ctx.translate(W, 0); ctx.scale(-1, 1); }
+    ctx.drawImage(src, t.ox, t.oy, t.vw * t.s, t.vh * t.s);
+    ctx.restore();
+  }
+
+  // ---- empty-room capture with countdown ----
+  $('cap').onclick = () => {
+    let n = 3;
+    say('Step out of frame... ' + n);
+    const iv = setInterval(() => {
+      n--;
+      if (n > 0) { say('Step out of frame... ' + n); return; }
+      clearInterval(iv);
+      plate = document.createElement('canvas');
+      plate.width = video.videoWidth; plate.height = video.videoHeight;
+      plate.getContext('2d').drawImage(video, 0, 0);
+      say('Captured. Step back in and make the seal: index + middle fingers up.');
+      setTimeout(() => say(''), 4000);
+    }, 1000);
+  };
+  $('vanish').onclick = () => trigger();
+  $('flip').onclick = async () => { facing = facing === 'user' ? 'environment' : 'user'; plate = null; await startCamera(); say('Camera flipped. Capture the empty room again.'); };
+
+  // ---- seal gesture: index + middle extended, ring + pinky curled ----
+  const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  function isSeal(h) {
+    const w = h[0];
+    const ext = (tip, pip) => d(h[tip], w) > d(h[pip], w) * 1.15;
+    return ext(8, 6) && ext(12, 10) && !ext(16, 14) && !ext(20, 18);
+  }
+
+  // ---- crows ----
+  function spawnCrows(cx, cy, n) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 140 + Math.random() * 520;
+      crows.push({
+        x: cx + (Math.random() - .5) * 120, y: cy + (Math.random() - .5) * 220,
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 140,
+        size: 10 + Math.random() * 20, ph: Math.random() * 6.28,
+        fr: 9 + Math.random() * 7, life: 0, max: 2.2 + Math.random() * 1.6
+      });
+    }
+  }
+  function drawCrow(c) {
+    const ang = Math.atan2(c.vy, c.vx);
+    const flap = Math.sin(c.ph) ;
+    const s = c.size;
+    const a = Math.max(0, 1 - Math.pow(c.life / c.max, 3));
+    ctx.save();
+    ctx.translate(c.x, c.y);
+    ctx.rotate(ang);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = '#08060a';
+    // wings (drawn perpendicular to heading, flapping up/down in "z" via skew)
+    for (const side of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.quadraticCurveTo(-s * .2, side * s * (.9 + flap * .5), -s * .9, side * s * (.5 + flap * .9));
+      ctx.quadraticCurveTo(-s * .35, side * s * .25, -s * .55, 0);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // body, head, beak
+    ctx.beginPath(); ctx.ellipse(0, 0, s * .55, s * .2, 0, 0, 6.283); ctx.fill();
+    ctx.beginPath(); ctx.arc(s * .55, 0, s * .14, 0, 6.283); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(s * .66, -s * .05); ctx.lineTo(s * .88, 0); ctx.lineTo(s * .66, s * .06); ctx.fill();
+    ctx.restore();
+  }
+
+  // ---- vanish / return ----
+  function center() {
+    if (lastHands.length) {
+      const t = xf(); const [x, y] = pt(lastHands[0][9], t); return [x, y];
+    }
+    return [W / 2, H / 2];
+  }
+  function trigger() {
+    if (!plate) { say('Capture the empty room first.'); setTimeout(() => say(''), 2500); return; }
+    if (cooldown > 0) return;
+    cooldown = 1.5;
+    vanished = !vanished;
+    plateTarget = vanished ? 1 : 0;
+    const [cx, cy] = center();
+    spawnCrows(vanished ? W / 2 : cx, vanished ? H / 2 : cy, 70);
+    if (navigator.vibrate) navigator.vibrate(vanished ? [40, 30, 80] : 40);
+    flash = 1;
+  }
+  let flash = 0;
+
+  // ---- main loop ----
+  function loop(now) {
+    const dt = Math.min((now - lastT) / 1000, .05); lastT = now;
+    const t = xf();
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+
+    if (video.readyState >= 2) drawSource(video, t, 1);
+    plateAlpha += (plateTarget - plateAlpha) * Math.min(1, dt * 3.2);
+    if (plate && plateAlpha > .01) drawSource(plate, t, plateAlpha);
+
+    // darken edges for mood, pulse on trigger
+    const g = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * .25, W / 2, H / 2, Math.max(W, H) * .75);
+    g.addColorStop(0, 'rgba(10,6,12,0)'); g.addColorStop(1, 'rgba(10,6,12,' + (.55 + flash * .3) + ')');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    if (flash > 0) { ctx.fillStyle = 'rgba(224,68,47,' + (flash * .25) + ')'; ctx.fillRect(0, 0, W, H); flash = Math.max(0, flash - dt * 2.5); }
+
+    // hand overlay
+    const links = [[0,1,2,3,4],[0,5,6,7,8],[0,9,10,11,12],[0,13,14,15,16],[0,17,18,19,20]];
+    let seal = false;
+    for (const h of lastHands) {
+      if (isSeal(h)) seal = true;
+      ctx.strokeStyle = 'rgba(239,233,225,.75)'; ctx.lineWidth = 2; ctx.lineCap = 'round';
+      for (const chain of links) {
+        ctx.beginPath();
+        chain.forEach((i, k) => { const [x, y] = pt(h[i], t); k ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+        ctx.stroke();
+      }
+      for (const i of [4, 8, 12, 16, 20]) {
+        const [x, y] = pt(h[i], t);
+        ctx.fillStyle = seal ? '#e0442f' : '#efe9e1';
+        ctx.beginPath(); ctx.arc(x, y, 5, 0, 6.283); ctx.fill();
+      }
+    }
+
+    // hold the seal ~0.6s to trigger
+    cooldown = Math.max(0, cooldown - dt);
+    sealHold = seal ? sealHold + dt : 0;
+    if (seal && cooldown === 0) {
+      const [cx, cy] = center();
+      ctx.strokeStyle = '#e0442f'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.arc(cx, cy - 60, 28, -Math.PI / 2, -Math.PI / 2 + Math.min(1, sealHold / .6) * 6.283); ctx.stroke();
+    }
+    if (sealHold > .6) { sealHold = 0; trigger(); }
+
+    // crows
+    for (let i = crows.length - 1; i >= 0; i--) {
+      const c = crows[i];
+      c.life += dt; c.ph += c.fr * dt;
+      c.vx *= 1 - dt * .35; c.vy = c.vy * (1 - dt * .35) - 60 * dt;
+      c.x += c.vx * dt; c.y += c.vy * dt;
+      if (c.life > c.max) { crows.splice(i, 1); continue; }
+      drawCrow(c);
+    }
+    requestAnimationFrame(loop);
+  }
+
+  $('go').onclick = init;
+})();
+</script>
+</body>
+</html>
