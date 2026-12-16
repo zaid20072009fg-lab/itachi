@@ -338,7 +338,7 @@ async function loadML(){
 
 /* ---------- نتائج التتبع ---------- */
 const seal={score:0,hold:0,block:0};
-const HOLD_NEEDED=.35;
+const HOLD_NEEDED=.3;
 const px=(a,b)=>Math.hypot((a.x-b.x)*SW,(a.y-b.y)*SH);
 function handInfo(l){return{l,s:Math.max(px(l[0],l[9]),1),c:{x:(l[0].x+l[9].x)/2,y:(l[0].y+l[9].y)/2}}}
 function evalSeal(hs){
@@ -346,18 +346,21 @@ function evalSeal(hs){
   if(hs.length>=2){
     const a=handInfo(hs[0]),b=handInfo(hs[1]),s=(a.s+b.s)/2;
     const dc=px(a.c,b.c)/s, dt=px(a.l[8],b.l[8])/s;
-    const up=(((a.l[0].y-a.l[8].y)*SH+(b.l[0].y-b.l[8].y)*SH)/2)/s;
-    const ext=(rise(px(a.l[8],a.l[0])/a.s,1.0,1.6)+rise(px(b.l[8],b.l[0])/b.s,1.0,1.6))/2;
-    best=Math.max(best,fall(dc,1.1,2.6)*fall(dt,1.1,2.4)*rise(up,.6,1.4)*ext);
+    const upA=((a.l[0].y-a.l[8].y)*SH)/a.s, upB=((b.l[0].y-b.l[8].y)*SH)/b.s, up=(upA+upB)/2;
+    const ext=Math.max(rise(px(a.l[8],a.l[0])/a.s,.8,1.4),rise(px(b.l[8],b.l[0])/b.s,.8,1.4));
+    // ختم دقيق: الأصابع للأعلى وأطرافها ملتصقة
+    best=Math.max(best,fall(dc,1.2,3.0)*fall(dt,1.2,3.0)*rise(up,.4,1.1)*ext);
+    // يدان متقاربتان وأصابعهما للأعلى (سماح أكبر لأن النموذج يتلخبط لما اليدين متداخلتين)
+    if(dc<2.3&&up>1.2)best=Math.max(best,.62);
   }
   for(const l of hs){
     const a=handInfo(l),s=a.s;
-    const ext=rise(px(l[8],l[0])/s,1.0,1.65)*rise(px(l[12],l[0])/s,1.0,1.65);
-    const curl=fall(px(l[16],l[0])/s,1.0,1.55)*fall(px(l[20],l[0])/s,.95,1.5);
-    const tog=fall(px(l[8],l[12])/s,.28,.75);
-    const up=rise(((l[0].y-l[8].y)*SH)/s,.2,.9);
-    const mid=fall(Math.abs(a.c.x-.5),.18,.42);
-    best=Math.max(best,ext*curl*tog*up*mid*.95);
+    const ext=rise(px(l[8],l[0])/s,.9,1.4)*rise(px(l[12],l[0])/s,.9,1.4);
+    const curl=.25+.75*fall(px(l[16],l[0])/s,1.0,1.6)*fall(px(l[20],l[0])/s,.95,1.55);
+    const tog=fall(px(l[8],l[12])/s,.35,.9);
+    const up=rise(((l[0].y-l[8].y)*SH)/s,.4,1.1);
+    const mid=fall(Math.abs(a.c.x-.5),.25,.5);
+    best=Math.max(best,ext*curl*tog*up*mid);
   }
   return best;
 }
@@ -629,7 +632,7 @@ function loopDetect(){
 }
 
 /* ---------- حلقة الرسم ---------- */
-let lastT=performance.now(),recStart=0;
+let lastT=performance.now(),recStart=0,lastSt=0;
 const pg=$('pg');
 function frame(now){
   requestAnimationFrame(frame);
@@ -637,9 +640,11 @@ function frame(now){
   if(!camOn||cam.readyState<2)return;
   // الإمساك بالختم
   if(!fx.active&&now>cooldownUntil){
-    if(seal.score>.5)seal.hold+=dt;else seal.hold=Math.max(0,seal.hold-dt*2.5);
+    if(seal.score>.4)seal.hold+=dt;else seal.hold=Math.max(0,seal.hold-dt*2.5);
     if(seal.hold>=HOLD_NEEDED){seal.hold=0;trigger(false)}
   }
+  if(mlState==='ok'&&!fx.active&&now-lastSt>300){lastSt=now;
+    const n=handPts.length;setStatus(n?(seal.score>.4?'شفت الختم، ثبّت…':(n>1?'شفت يديك. ضمهم للأعلى':'شفت يد واحدة')):'ما شفت يديك بعد','ok')}
   pg.style.strokeDashoffset=176*(1-clamp(fx.active?1:seal.hold/HOLD_NEEDED));
   fxStep(dt,now);crowStep(dt);eyesLerp(dt);
   renderScene(dt,now);present();
